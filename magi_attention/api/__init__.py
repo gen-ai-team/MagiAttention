@@ -61,6 +61,7 @@ from .magi_attn_interface import (
     roll_simple,
     undispatch,
 )
+from .static_cp import StaticCPMeta, StaticCPRuntime, static_cp_ranges
 
 __all__ = [
     # ---- public API functions ----
@@ -113,4 +114,8 @@ __all__ = [
     # ---- runtime manager ----
     "DistAttnRuntimeDictManager",
     "dist_attn_runtime_dict_mgr",
+    # ---- static-shape context parallelism (CUDA graphs) ----
+    "StaticCPRuntime",
+    "StaticCPMeta",
+    "static_cp_ranges",
 ]

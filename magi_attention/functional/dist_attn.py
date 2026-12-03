@@ -252,6 +252,18 @@ class DistAttnRuntime:
             and not self.bwd_hp_reduce
         )
 
+        # NOTE: zero the remote kv buffer before each fetch. Set by `StaticCPRuntime` with native
+        # grpcoll, whose fixed-size buffer receives only the tokens a mask needs: the FFA kernels
+        # load whole tiles of k/v rows, and uninitialized rows next to a range's end can turn
+        # into NaN gradients.
+        self.zero_init_remote_kv = False
+
+        # NOTE: run the FFA forward in deterministic mode even when
+        # MAGI_ATTENTION_DETERMINISTIC_MODE is off. Set by `StaticCPRuntime`, whose ranges may cover
+        # the same q rows several times in one call: the forward then reduces them atomically, in an
+        # order that changes from call to call.
+        self.deterministic_fwd = False
+
         # ----------    internal temporary work list   --------- #
 
         self._reset_work_list()
@@ -1319,7 +1331,7 @@ class DistAttnRuntime:
                     disable_fwd_atomic_reduction=(
                         attn_arg.disable_fwd_atomic_reduction and out_acc is None
                     ),
-                    deterministic=self.deterministic,
+                    deterministic=self.deterministic or self.deterministic_fwd,
                     sm_margin=self.fwd_sm_margin,
                     # optional args below mainly for sparse attn
                     ref_block_size=None,
@@ -1563,8 +1575,9 @@ class DistAttnRuntime:
             # the doubled seqlen, then chunk into K/V views below.
             remote_kv_seqlen *= 2
 
-        # Init remote kv buffer
-        remote_kv_buffer = torch.empty(
+        # Init remote kv buffer (zeroed when the group cast may fill only part of it, see
+        # `zero_init_remote_kv`)
+        remote_kv_buffer = (torch.zeros if self.zero_init_remote_kv else torch.empty)(
             remote_kv_seqlen,
             num_heads,
             head_dim,
