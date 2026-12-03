@@ -258,6 +258,12 @@ class DistAttnRuntime:
         # into NaN gradients.
         self.zero_init_remote_kv = False
 
+        # NOTE: run the FFA forward in deterministic mode even when
+        # MAGI_ATTENTION_DETERMINISTIC_MODE is off. Set by `StaticCPRuntime`, whose ranges may cover
+        # the same q rows several times in one call: the forward then reduces them atomically, in an
+        # order that changes from call to call.
+        self.deterministic_fwd = False
+
         # ----------    internal temporary work list   --------- #
 
         self._reset_work_list()
@@ -1325,7 +1331,7 @@ class DistAttnRuntime:
                     disable_fwd_atomic_reduction=(
                         attn_arg.disable_fwd_atomic_reduction and out_acc is None
                     ),
-                    deterministic=self.deterministic,
+                    deterministic=self.deterministic or self.deterministic_fwd,
                     sm_margin=self.fwd_sm_margin,
                     # optional args below mainly for sparse attn
                     ref_block_size=None,

@@ -27,7 +27,9 @@ mask cannot replay another. ``StaticCPRuntime`` turns every per-mask quantity in
   and the received tokens land in the fixed buffer in source-rank order.
 * The FFA range tables of both stages have a fixed capacity (``max_ranges``), padded with empty
   ``[0, 0]`` ranges, and the flags derived from the ranges are fixed to values right for any ranges
-  (no stage is skipped, the forward reduces atomically).
+  (no stage is skipped, the forward reduces atomically). The ranges may cover the same q rows several
+  times in one stage, so the forward runs in FFA's deterministic mode: the same inputs give the same
+  bits on every call, as with the per-mask plan.
 * ``prepare`` plans a mask on the host without communication: the dispatch solver picks every rank's
   chunks (the same chunks ``magi_attn_flex_key`` would give it), and ``static_cp_ranges`` cuts the mask
   into FFA ranges over this rank's chunks (host stage) and over the remote K/V buffer (remote stage).
@@ -204,6 +206,8 @@ class StaticCPRuntime:
             arg.skip_attn_fwd = arg.skip_attn_bwd = False
             arg.disable_fwd_atomic_reduction = False
             self._tables.append(table)
+        # several ranges of a stage can write the same q rows: reduce them in a fixed order
+        runtime.deterministic_fwd = True
 
     def _zeros(self, rows: int, *shape: int) -> torch.Tensor:
         """Zero int32 rows inside a buffer with ``_RANGES_SLACK_ROWS`` zero rows after them."""
@@ -490,7 +494,20 @@ def static_cp_ranges(
     aligned as in FFA (query q sees keys up to ``q + k_end - q_end``): a causal block cut to a segment
     pair splits into rows that see no key there (dropped), a causal diagonal and rows that see the
     whole key segment (full). Every (query, key) pair of the mask lands in exactly one range.
+
+    The pieces are then merged in the kernel's coordinates (``_merge_ranges``), so that a query row
+    is in as few ranges as the mask allows: e.g. one causal document gives one range per run of
+    query rows, not one per (query chunk, key chunk) pair.
     """
+    return _merge_ranges(_cut_ranges(blocks, q_segments, k_segments))
+
+
+def _cut_ranges(
+    blocks: np.ndarray,
+    q_segments: list[tuple[int, int, int]],
+    k_segments: list[tuple[int, int, int]],
+) -> list[tuple[int, int, int, int, int]]:
+    """``static_cp_ranges`` before merging: per block and segment pair."""
     out: list[tuple[int, int, int, int, int]] = []
     rows = blocks.tolist()
     for q_base, q_start, q_len in q_segments:
@@ -515,14 +532,13 @@ def static_cp_ranges(
                     )
                     continue
                 shift = ke - qe  # query q sees keys <= q + shift
-                first = max(
-                    a, lo - shift
-                )  # the first row that sees a key of this segment
+                # the first row that sees a key of this segment
+                first = max(a, lo - shift)
                 if first >= b:
                     continue
-                full_from = max(
-                    first, min(b, hi - shift - 1)
-                )  # from here rows see the whole segment
+                # the diagonal ends at the row that sees exactly the whole segment; rows after it
+                # see the whole segment too, and beyond it (full)
+                full_from = max(first, min(b, hi - shift))
                 if first < full_from:
                     out.append(
                         (
@@ -543,4 +559,65 @@ def static_cp_ranges(
                             0,
                         )
                     )
+    return out
+
+
+def _merge_ranges(
+    ranges: list[tuple[int, int, int, int, int]],
+) -> list[tuple[int, int, int, int, int]]:
+    """The same (query, key) pairs in fewer ranges. Ranges must not share a pair, and every row of a
+    causal range must see at least one of its keys (true of ``_cut_ranges``).
+
+    A range is, per query row q, the keys ``[k_start, f(q))`` with f flat (full) or rising by one per
+    row (causal). The ranges are cut at every query boundary of any range; then, per query run,
+    ranges with adjacent keys merge (full + full is full, full + causal is causal: every causal row
+    sees the full keys before it); then runs merge down the rows when the key start is the same and
+    f goes on with the same slope.
+    """
+    if not ranges:
+        return []
+    cuts = sorted({r[0] for r in ranges} | {r[1] for r in ranges})
+    index = {c: i for i, c in enumerate(cuts)}
+    # per elementary query run: [k_start, f at the run's last row, type]
+    runs: dict[int, list[list[int]]] = {}
+    for qs, qe, ks, ke, kind in ranges:
+        for i in range(index[qs], index[qe]):
+            end = cuts[i + 1]
+            runs.setdefault(i, []).append([ks, ke - (qe - end) if kind else ke, kind])
+    out: list[tuple[int, int, int, int, int]] = []
+    # open_[k_start] = [q_start, q_end, f(q_end - 1), slope]; slope None while one row tall
+    open_: dict[int, list] = {}
+    prev_end = None
+    for i in sorted(runs):
+        a, b = cuts[i], cuts[i + 1]
+        # one row tall, causal is full: the row sees every key of the range
+        pieces = sorted([ks, ke, kind if b - a > 1 else 0] for ks, ke, kind in runs[i])
+        merged = [pieces[0]]
+        for ks, ke, kind in pieces[1:]:
+            last = merged[-1]
+            if last[1] == ks and last[2] == 0:
+                last[1], last[2] = ke, kind
+            else:
+                merged.append([ks, ke, kind])
+        nxt: dict[int, list] = {}
+        for ks, ke, kind in merged:
+            slope = None if b - a == 1 else kind
+            first = ke - (b - 1 - a) if kind else ke  # f(a)
+            run = open_.pop(ks, None) if prev_end == a else None
+            if run is not None:
+                s = run[3] if run[3] is not None else slope
+                step = first - run[2]
+                if (s is None and step in (0, 1)) or (
+                    s is not None and step == s and slope in (None, s)
+                ):
+                    nxt[ks] = [run[0], b, ke, step if s is None else s]
+                    continue
+                open_[ks] = run
+            nxt[ks] = [a, b, ke, slope]
+        for ks, (qa, qb, ke, slope) in open_.items():
+            out.append((qa, qb, ks, ke, 1 if slope == 1 else 0))
+        open_, prev_end = nxt, b
+    for ks, (qa, qb, ke, slope) in open_.items():
+        out.append((qa, qb, ks, ke, 1 if slope == 1 else 0))
+    out.sort()
     return out

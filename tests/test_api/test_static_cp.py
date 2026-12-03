@@ -122,7 +122,23 @@ class TestStaticCPRanges(unittest.TestCase):
         ranges = static_cp_ranges(
             np.array([(0, 64, 40, 64, 1)]), [(0, 0, 64)], [(0, 0, 64)]
         )
-        self.assertEqual(ranges, [(40, 63, 40, 63, 1), (63, 64, 40, 64, 0)])
+        self.assertEqual(ranges, [(40, 64, 40, 64, 1)])
+
+    def test_merged_to_one_range_per_query_row_on_the_host(self):
+        # a rank's chunks in sequence order: every query row is in one host range, and one causal
+        # document is one range
+        for blocks in ([(0, _T, 0, _T, 1)], [(0, 100, 0, 100, 1), (100, _T, 0, _T, 0)]):
+            pos = np.concatenate(
+                [np.arange(c * _CHUNK, (c + 1) * _CHUNK) for c in (1, 2, 5, 6, 11)]
+            )
+            host = [(i * _CHUNK, int(pos[i * _CHUNK]), _CHUNK) for i in range(5)]
+            ranges = static_cp_ranges(np.asarray(blocks), host, host)
+            depth = np.zeros(pos.size, dtype=np.int64)
+            for qs, qe, *_ in ranges:
+                depth[qs:qe] += 1
+            self.assertEqual(depth.max(), 1, ranges)
+            if len(blocks) == 1:
+                self.assertEqual(len(ranges), 1, ranges)
 
 
 # ---------------------------------------------------------------- runtime (GPU)
@@ -257,6 +273,18 @@ class TestStaticCPRuntime(DistTestBase):
                 (1e-2, 1e-5, 2e-2, 2e-2, 2e-2),
             ):
                 self.assertLess(_rel(a, b), tol, f"{len(blocks)}-block mask: {name}")
+            again = self._attend(
+                lambda q, k, v, meta=meta: rt.calc_attn(
+                    q, k, v, meta, softmax_scale=SCALE
+                ),
+                *(x.index_select(0, pos_d) for x in (qg, kg, vg)),
+                gog.index_select(0, pos_d),
+            )
+            for name, a, b in zip(("out", "lse"), static, again):
+                self.assertTrue(
+                    torch.equal(a, b),
+                    f"{len(blocks)}-block mask: {name} not bitwise repeatable",
+                )
             prepared.append((pos_d, meta, static))
             full_volume = (self.world_size - 1) * T // self.world_size
             if native:
