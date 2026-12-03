@@ -7,6 +7,8 @@ permissions:
   contents: write
 jobs:
   deploy:
+    # Upstream's runner group and docs site; skip it in forks.
+    if: github.repository == 'SandAI-org/MagiAttention'
     runs-on:
       group: default
     container:

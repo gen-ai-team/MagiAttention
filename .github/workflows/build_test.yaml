@@ -72,8 +72,10 @@ jobs:
 
   test_MagiAttention_ngc2510_cuda13:
     needs: [detect_changes]
+    # Needs upstream's self-hosted GPU runner and registry; no such runner here, so skip it in forks.
     if: |
       always() &&
+      github.repository == 'SandAI-org/MagiAttention' &&
       (
         needs.detect_changes.outputs.MagiAttention == 'true'
       )
