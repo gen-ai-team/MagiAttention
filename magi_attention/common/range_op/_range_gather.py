@@ -173,16 +173,19 @@ def range_gather(
     Returns:
         A new tensor containing the gathered values, put into output if provided.
     """
+    cu_range_sizes = kwargs.pop("cu_range_sizes", None)
+    total_size = kwargs.pop("total_size", None)
+    row_map = kwargs.pop("row_map", None)
+
     # ---   precomputed gather: a cached row index   --- #
 
     if (
         dim == 0
-        and kwargs.get("row_map") is not None
-        and kwargs.get("cu_range_sizes") is not None
-        and kwargs.get("total_size") is not None
+        and row_map is not None
+        and cu_range_sizes is not None
         and not torch.compiler.is_compiling()
     ):
-        index = _cached_row_index(ranges, kwargs["cu_range_sizes"], kwargs["row_map"])
+        index = _cached_row_index(ranges, cu_range_sizes, row_map)
         if output is None:
             return input.index_select(0, index)
         assert output.is_contiguous(), "output must be contiguous when provided"
@@ -194,8 +197,6 @@ def range_gather(
     ranges = ranges.contiguous()
 
     # Calculate cu_range_sizes and total_size if not provided
-    cu_range_sizes = kwargs.pop("cu_range_sizes", None)
-    total_size = kwargs.pop("total_size", None)
     if cu_range_sizes is None or total_size is None:
         cu_range_sizes, total_size = _calc_cu_range_sizes(
             ranges,
@@ -221,7 +222,6 @@ def range_gather(
 
     # Calculate row_map if not provided but required
     if kernel_backend == "per_row":
-        row_map = kwargs.pop("row_map", None)
         if row_map is None:
             row_map = _calc_ranges_row_map(ranges, total_size)
         else:

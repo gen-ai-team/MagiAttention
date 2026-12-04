@@ -873,8 +873,10 @@ def magi_attn_flex_key_from_plan(
             is_same_source=plan.is_same_source,
             is_q_permutable=plan.is_q_permutable,
             is_k_permutable=plan.is_k_permutable,
+            ref_dispatch_meta_q=plan.dispatch_meta_q,
+            ref_dispatch_meta_k=plan.dispatch_meta_k,
             head_dim_v=plan.head_dim_v,
-            plan=plan,
+            solved_attn_solver=plan.attn_solver,
         )
     return key
 

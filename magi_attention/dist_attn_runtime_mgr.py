@@ -43,6 +43,7 @@ from magi_attention.functional.roll import roll_p2p as roll_func
 from magi_attention.functional.roll import roll_simple_p2p as roll_simple_func
 from magi_attention.meta import (
     make_attn_meta_from_dispatch_meta,
+    make_attn_meta_from_solved_solver,
     make_dispatch_meta_from_qk_ranges,
 )
 from magi_attention.meta.collection import DispatchMeta
@@ -561,8 +562,9 @@ class DistAttnPlan:
     ('plan_dist_attn_runtime'): the dispatch meta and the solved static solver.
 
     It needs no device and no collective, so it can be made ahead of time in another process
-    (e.g. a dataloader worker) and pickled; 'init_dist_attn_runtime_mgr(..., plan=...)' then
-    only makes the comm/calc meta and the runtime over the cp group.
+    (e.g. a dataloader worker) and pickled; 'init_dist_attn_runtime_mgr' with its dispatch meta
+    (``ref_dispatch_meta_q``/``ref_dispatch_meta_k``) and ``solved_attn_solver=attn_solver``
+    then only makes the comm/calc meta and the runtime over the cp group.
     """
 
     q_ranges: AttnRanges
@@ -690,7 +692,7 @@ def init_dist_attn_runtime_mgr(
     ref_dispatch_meta_q: DispatchMeta | None = None,
     ref_dispatch_meta_k: DispatchMeta | None = None,
     head_dim_v: int | None = None,
-    plan: "DistAttnPlan | None" = None,
+    solved_attn_solver: DistAttnSolver | None = None,
 ) -> DistAttnRuntimeMgr:
     """
 
@@ -731,6 +733,11 @@ def init_dist_attn_runtime_mgr(
 
         dist_attn_config (DistAttnConfig): dist attn config.
             ``uneven_shard`` is read from ``dist_attn_config.dispatch_config.uneven_shard``.
+
+        solved_attn_solver (DistAttnSolver, optional): a static solver already solved for these
+            ranges and ``ref_dispatch_meta_q``/``ref_dispatch_meta_k`` without a cp group
+            (``DistAttnPlan``); then only the comm/calc meta are made from it, no solve.
+            Default to ``None``.
 
     Returns:
         DistAttnRuntimeMgr: dist attn runtime manager.
@@ -786,16 +793,6 @@ def init_dist_attn_runtime_mgr(
 
     cp_size = dist.get_world_size(cp_group)
     cp_rank = dist.get_rank(cp_group)
-    if plan is not None:
-        # the dispatch meta and the solved solver of 'plan_dist_attn_runtime'
-        assert (plan.cp_rank, plan.cp_size) == (cp_rank, cp_size), (
-            f"the plan is for cp rank {plan.cp_rank} of {plan.cp_size}, "
-            f"not {cp_rank} of {cp_size}"
-        )
-        ref_dispatch_meta_q, ref_dispatch_meta_k = (
-            plan.dispatch_meta_q,
-            plan.dispatch_meta_k,
-        )
 
     logger.info(
         "============================================================\n"
@@ -988,21 +985,30 @@ def init_dist_attn_runtime_mgr(
     logger.info(
         "[Attn Meta] Building comm_meta, calc_meta, and attn_solver from dispatch meta..."
     )
-    comm_meta, calc_meta, attn_solver = make_attn_meta_from_dispatch_meta(
-        q_ranges=q_ranges,
-        k_ranges=k_ranges,
-        attn_mask_type=attn_mask_type,
-        num_heads_q=num_heads_q,
-        num_heads_kv=num_heads_kv,
-        head_dim=head_dim,
-        dispatch_meta_q=dispatch_meta_q,
-        dispatch_meta_k=dispatch_meta_k,
-        overlap_config=overlap_config,
-        cp_group=cp_group,
-        cp_mesh=cp_mesh,
-        head_dim_v=head_dim_v,
-        solved=plan.attn_solver if plan is not None else None,
-    )
+    if solved_attn_solver is not None:
+        assert (
+            ref_dispatch_meta_q is not None and ref_dispatch_meta_k is not None
+        ), "a solved solver comes with the dispatch meta it was solved for"
+        comm_meta, calc_meta, attn_solver = make_attn_meta_from_solved_solver(
+            solved=solved_attn_solver,
+            cp_group=cp_group,
+            cp_mesh=cp_mesh,
+        )
+    else:
+        comm_meta, calc_meta, attn_solver = make_attn_meta_from_dispatch_meta(
+            q_ranges=q_ranges,
+            k_ranges=k_ranges,
+            attn_mask_type=attn_mask_type,
+            num_heads_q=num_heads_q,
+            num_heads_kv=num_heads_kv,
+            head_dim=head_dim,
+            dispatch_meta_q=dispatch_meta_q,
+            dispatch_meta_k=dispatch_meta_k,
+            overlap_config=overlap_config,
+            cp_group=cp_group,
+            cp_mesh=cp_mesh,
+            head_dim_v=head_dim_v,
+        )
 
     logger.info(
         "[CommMeta]\n%r\n"
