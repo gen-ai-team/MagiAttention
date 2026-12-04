@@ -131,3 +131,44 @@ def make_attn_meta_from_dispatch_meta(
     )
 
     return comm_meta, calc_meta, attn_solver
+
+
+@nvtx.instrument_nvtx
+def make_attn_meta_from_solved_solver(
+    solved: DistAttnSolver,
+    cp_group: dist.ProcessGroup,
+    cp_mesh: DeviceMesh | None = None,
+) -> tuple[CommMeta, CalcMeta, BaseDistAttnSolver]:
+    """Make the communication and calculation meta from a static solver already solved
+    without a cp group (``DistAttnPlan``, see ``plan_dist_attn_runtime``)
+
+    Args:
+        solved (DistAttnSolver): the solved static solver, made for this rank of ``cp_group``.
+        cp_group (dist.ProcessGroup): the process group the solver gets.
+        cp_mesh (DeviceMesh, optional): the process mesh. Defaults to ``None``.
+
+    Returns:
+        tuple[CommMeta, CalcMeta, BaseDistAttnSolver]:
+            the communication meta, calculation meta and the attn solver.
+    """
+    assert not env.comm.is_qo_comm_enable(), "a solved solver is the static one"
+    assert solved.is_solved
+    assert (solved.cp_rank, solved.cp_size) == (
+        dist.get_rank(cp_group),
+        dist.get_world_size(cp_group),
+    ), (
+        f"the solver was solved for cp rank {solved.cp_rank} of {solved.cp_size}, "
+        f"not {dist.get_rank(cp_group)} of {dist.get_world_size(cp_group)}"
+    )
+    solved.cp_group, solved.cp_mesh = cp_group, cp_mesh
+
+    comm_meta = solved.make_comm_meta()
+    calc_meta = solved.make_calc_meta()
+
+    # Sanity check
+    assert comm_meta.overlap_degree == calc_meta.overlap_degree, (
+        "The overlap degree is inconsistent between "
+        f"comm meta ({comm_meta.overlap_degree=}) and calc meta ({calc_meta.overlap_degree=})."
+    )
+
+    return comm_meta, calc_meta, solved
