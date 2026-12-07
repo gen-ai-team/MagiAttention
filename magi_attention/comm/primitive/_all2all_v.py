@@ -72,40 +72,40 @@ def all2all_v(
             which will wait for the comm kernel done and the output ready
     """
 
-    assert (
-        len(input_split_size_list)
-        == len(output_split_size_list)
-        == dist.get_world_size(group)
-    )
+    world_size = group.size()
+    assert len(input_split_size_list) == len(output_split_size_list) == world_size
     assert input.stride() == output.stride()
 
-    a2av_comm_bytes = _calc_a2v_comm_bytes(
-        input_split_size_list=input_split_size_list,
-        output_split_size_list=output_split_size_list,
-        stride0=input.stride(0),
-        dtype=input.dtype,
-        rank=dist.get_rank(group),
-    )
-
-    with nvtx.add_nvtx_event(
-        (
-            f"a2av: "
-            f"{a2av_comm_bytes=} | "
+    # DEVIATION: straight to the process group, without dist.all_to_all_single's Python
+    # wrappers (c10d logging, group and rank lookups, argument checks), and the NVTX label
+    # is only built when NVTX is on.
+    # Reason: ~0.1 ms of host time per call, three calls per dist-attn fwd+bwd.
+    caption = "a2av"
+    if nvtx.NVTX_ENABLED:
+        a2av_comm_bytes = _calc_a2v_comm_bytes(
+            input_split_size_list=input_split_size_list,
+            output_split_size_list=output_split_size_list,
+            stride0=input.stride(0),
+            dtype=input.dtype,
+            rank=dist.get_rank(group),
+        )
+        caption += (
+            f": {a2av_comm_bytes=} | "
             f"{input.shape=} | "
             f"{output.shape=} | "
             f"{input_split_size_list=} | "
             f"{output_split_size_list=}"
         )
-    ):
-        work_nccl = dist.all_to_all_single(
-            output=output,
-            input=input,
-            output_split_sizes=output_split_size_list,
-            input_split_sizes=input_split_size_list,
-            group=group,
-            async_op=async_op,
-        )
 
+    with nvtx.add_nvtx_event(caption):
+        opts = dist.AllToAllOptions()
+        opts.asyncOp = async_op
+        work_nccl = group.alltoall_base(
+            output, input, output_split_size_list, input_split_size_list, opts
+        )
+        if not async_op:
+            work_nccl.wait()
+            work_nccl = None
         work = GeneralWork(work=work_nccl)
 
     return work

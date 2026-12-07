@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import weakref
 from typing import Literal, TypeAlias
 
 import torch
@@ -123,6 +124,30 @@ def range_gather_per_row_kernel(
         tl.store(curr_out_ptr + cols, inp, mask=cols < elem_in_last_block)
 
 
+# The row index of a precomputed gather (the comm meta's permutations, fixed per plan) by its
+# ranges tensor: an index_select launches one ATen kernel, where the triton kernel's launch path
+# costs several times its host time on every call.
+_row_index_cache: dict[int, tuple[weakref.ref, torch.Tensor]] = {}
+
+
+def _cached_row_index(
+    ranges: torch.Tensor, cu_range_sizes: torch.Tensor, row_map: torch.Tensor
+) -> torch.Tensor:
+    key = id(ranges)
+    hit = _row_index_cache.get(key)
+    if hit is not None and hit[0]() is ranges:
+        return hit[1]
+    row_map = row_map.long()
+    rows = torch.arange(row_map.numel(), device=ranges.device)
+    index = ranges[row_map, 0].long() + rows - cu_range_sizes[row_map].long()
+
+    def evict(_: "weakref.ref[torch.Tensor]", key: int = key) -> None:
+        _row_index_cache.pop(key, None)
+
+    _row_index_cache[key] = (weakref.ref(ranges, evict), index)
+    return index
+
+
 @nvtx.instrument_nvtx
 def range_gather(
     input: torch.Tensor,
@@ -148,14 +173,30 @@ def range_gather(
     Returns:
         A new tensor containing the gathered values, put into output if provided.
     """
+    cu_range_sizes = kwargs.pop("cu_range_sizes", None)
+    total_size = kwargs.pop("total_size", None)
+    row_map = kwargs.pop("row_map", None)
+
+    # ---   precomputed gather: a cached row index   --- #
+
+    if (
+        dim == 0
+        and row_map is not None
+        and cu_range_sizes is not None
+        and not torch.compiler.is_compiling()
+    ):
+        index = _cached_row_index(ranges, cu_range_sizes, row_map)
+        if output is None:
+            return input.index_select(0, index)
+        assert output.is_contiguous(), "output must be contiguous when provided"
+        return torch.index_select(input, 0, index, out=output)
+
     # ---   calculate meta   --- #
 
     # Make ranges contiguous
     ranges = ranges.contiguous()
 
     # Calculate cu_range_sizes and total_size if not provided
-    cu_range_sizes = kwargs.pop("cu_range_sizes", None)
-    total_size = kwargs.pop("total_size", None)
     if cu_range_sizes is None or total_size is None:
         cu_range_sizes, total_size = _calc_cu_range_sizes(
             ranges,
@@ -181,7 +222,6 @@ def range_gather(
 
     # Calculate row_map if not provided but required
     if kernel_backend == "per_row":
-        row_map = kwargs.pop("row_map", None)
         if row_map is None:
             row_map = _calc_ranges_row_map(ranges, total_size)
         else:
