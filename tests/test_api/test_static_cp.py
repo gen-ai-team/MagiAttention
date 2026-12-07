@@ -75,6 +75,9 @@ def _random_blocks(rng):
             blocks.append((s, s + n, int(rng.integers(0, s + 1)), s + n, 0))
         elif r < 0.45 and n > 4:
             blocks.append((s, s + n, s + int(rng.integers(1, n)), s + n, 1))
+        elif r < 0.6 and s + n < _T:
+            # keys running past the queries: a causal block with a non-zero FFA diagonal shift
+            blocks.append((s, s + n, s, min(_T, s + n + int(rng.integers(1, 17))), 1))
         else:
             blocks.append((s, s + n, s, s + n, 1))
         s += n

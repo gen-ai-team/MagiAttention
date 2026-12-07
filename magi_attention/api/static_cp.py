@@ -56,7 +56,7 @@ import torch.distributed as dist
 
 from magi_attention import env
 from magi_attention.common import AttnForwardMeta, AttnRanges
-from magi_attention.common.enum import AttnMaskType
+from magi_attention.common.enum import AttnMaskType, MagiAttentionKernelBackend
 from magi_attention.config import DispatchConfig, DistAttnConfig, OverlapConfig
 from magi_attention.dist_attn_runtime_mgr import (
     DistAttnRuntimeMgr,
@@ -92,7 +92,7 @@ class StaticCPRuntime:
         total_seqlen: the sequence length (q and k are the same source); a multiple of
             ``cp_size * chunk_size`` (no padding).
         num_heads_q, num_heads_kv, head_dim: the attention shape.
-        cp_group: the context-parallel group (intranode, overlap degree 1).
+        cp_group: the context-parallel group (two ranks or more, intranode, overlap degree 1).
         max_ranges: the capacity of each stage's FFA range table.
         chunk_size: the dispatch chunk; capped like ``magi_attn_flex_key`` caps it
             (``MAGI_ATTENTION_MIN_CHUNKS_PER_RANK``). Defaults to that cap.
@@ -119,10 +119,29 @@ class StaticCPRuntime:
             raise NotImplementedError(
                 "StaticCPRuntime supports neither hierarchical nor qo communication"
             )
+        backend = env.general.kernel_backend()
+        if backend is not MagiAttentionKernelBackend.FFA:
+            # a mask lives in the FFA range tables; the other backends read the AttnArg's ranges,
+            # which stay the full mask's, so they would silently attend everything
+            raise NotImplementedError(
+                "StaticCPRuntime holds a mask in the FFA range tables, which the "
+                f"{backend.value} backend does not read"
+            )
+        if env.general.is_range_merge_enable():
+            # range merging gives the AttnArg merged range tables with their own extra keys, which
+            # the static tables below replace
+            raise NotImplementedError(
+                "StaticCPRuntime holds its own FFA range tables: unset MAGI_ATTENTION_RANGE_MERGE"
+            )
         self.native = env.comm.is_native_grpcoll_enable()
         self.total_seqlen = total_seqlen
         self.cp_size = dist.get_world_size(cp_group)
         self.cp_rank = dist.get_rank(cp_group)
+        if self.cp_size == 1:
+            raise NotImplementedError(
+                "StaticCPRuntime needs a cp group of two ranks or more: at cp 1 there is no remote "
+                "stage to make static, and the dispatch meta takes a shortcut with one chunk"
+            )
         if self.native and self.cp_size > 8:
             raise NotImplementedError(
                 "StaticCPRuntime's native group collectives are intranode only"
@@ -205,6 +224,8 @@ class StaticCPRuntime:
             arg.ffa_bwd_args_dict = dict(table)
             arg.skip_attn_fwd = arg.skip_attn_bwd = False
             arg.disable_fwd_atomic_reduction = False
+            # the full mask's k ranges may be non-overlapping and sorted while a mask's are not
+            arg.disable_bwd_dkv_atomic_reduction = False
             self._tables.append(table)
         # several ranges of a stage can write the same q rows: reduce them in a fixed order
         runtime.deterministic_fwd = True
@@ -225,7 +246,13 @@ class StaticCPRuntime:
         runtime = self.runtime_mgr.dist_attn_runtime
         ids = self.cp_rank * n + torch.arange(n, device=self.device)
         if self.native:
-            # K/V-shaped bf16 rows (the kernels' alignment), the id in two exactly representable digits
+            # K/V-shaped bf16 rows (the kernels' alignment), the id in base-256 digits: bf16 holds
+            # integers exactly only up to 256, so two digits would stop being exact at 65792 and
+            # the check below would fail on a long sequence. Three reach 2**24.
+            if self.head_dim < 3:
+                raise NotImplementedError(
+                    f"StaticCPRuntime's native layout check needs head_dim >= 3, got {self.head_dim}"
+                )
             kv = torch.zeros(
                 n,
                 self.num_heads_kv,
@@ -233,12 +260,15 @@ class StaticCPRuntime:
                 dtype=torch.bfloat16,
                 device=self.device,
             )
-            kv[:, 0, 0] = (ids // 256).to(torch.bfloat16)
-            kv[:, 0, 1] = (ids % 256).to(torch.bfloat16)
+            kv[:, 0, 0] = (ids // 65536).to(torch.bfloat16)
+            kv[:, 0, 1] = (ids // 256 % 256).to(torch.bfloat16)
+            kv[:, 0, 2] = (ids % 256).to(torch.bfloat16)
             work, buffer = runtime._fetch_remote_kv(local_kv=(kv, kv), overlap_stage=0)
             received_k = work.wait_post_process(buffer)[0]
             k_ids = (
-                received_k[:, 0, 0].float() * 256 + received_k[:, 0, 1].float()
+                received_k[:, 0, 0].float() * 65536
+                + received_k[:, 0, 1].float() * 256
+                + received_k[:, 0, 2].float()
             ).long()
         else:
             fused = ids.to(torch.float32).view(n, 1, 1)
@@ -313,7 +343,9 @@ class StaticCPRuntime:
             is_q_permutable=True,
             is_k_permutable=True,
         )
-        chunk = self.chunk_size
+        # the meta's own chunk size, not ours: the solver is free to express its partitions in
+        # another one (its cp1 shortcut makes the whole sequence one chunk)
+        chunk = dispatch_meta_q.chunk_size
         chunk_starts = [
             np.asarray(p, dtype=np.int64) * chunk for p in dispatch_meta_q.partitions
         ]
@@ -467,7 +499,10 @@ class _LoadBeforeBackward(torch.autograd.Function):
     def backward(ctx: Any, grad: torch.Tensor) -> tuple[torch.Tensor, None, None, None]:
         ctx.runtime.load(ctx.meta)
         if ctx.runtime.native:
+            # both keys: the backward's group reduce reads "group_reduce" out of this one dict, and
+            # with the tail reduce hidden no group cast runs before it to rewrite it
             ctx.runtime._native_handles["group_cast"] = ctx.handle
+            ctx.runtime._native_handles["group_reduce"] = ctx.handle
         return grad, None, None, None
 
 
